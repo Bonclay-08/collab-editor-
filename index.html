@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html>
+<body>
+  <h3>Shared editor</h3>
+  <div id="status">connecting...</div>
+  <textarea id="editor" rows="12" cols="60"></textarea>
+  <h4>Message log</h4>
+  <pre id="log"></pre>
+
+  <script>
+    const editor = document.getElementById("editor");
+    const status = document.getElementById("status");
+    const logEl = document.getElementById("log");
+    const ws = new WebSocket("ws://localhost:8765");
+    let lastText = "";
+    const logLines = [];
+
+    function log(direction, obj) {
+      logLines.push(direction + " " + JSON.stringify(obj));
+      if (logLines.length > 10) logLines.shift();
+      logEl.textContent = logLines.join("\n");
+    }
+
+    function send(op) {
+      ws.send(JSON.stringify(op));
+      log("OUT", op);
+    }
+
+    ws.onopen = () => status.textContent = "connected";
+    ws.onclose = () => status.textContent = "disconnected";
+
+    ws.onmessage = (e) => {
+      const op = JSON.parse(e.data);
+      log("IN ", op);
+
+      if (op.type === "init") {
+        editor.value = lastText = op.text;
+        return;
+      }
+
+      // remember the cursor so it doesn't jump
+      let start = editor.selectionStart;
+      let end = editor.selectionEnd;
+
+      if (op.type === "insert") {
+        lastText = lastText.slice(0, op.pos) + op.text + lastText.slice(op.pos);
+        if (op.pos <= start) start += op.text.length;
+        if (op.pos <= end) end += op.text.length;
+      } else if (op.type === "delete") {
+        lastText = lastText.slice(0, op.pos) + lastText.slice(op.pos + op.length);
+        if (op.pos < start) start = Math.max(op.pos, start - op.length);
+        if (op.pos < end) end = Math.max(op.pos, end - op.length);
+      }
+
+      editor.value = lastText;
+      editor.setSelectionRange(start, end);
+    };
+
+    // work out what changed by trimming the common start and end
+    editor.addEventListener("input", () => {
+      const now = editor.value;
+      let prefix = 0;
+      while (prefix < lastText.length && prefix < now.length &&
+             lastText[prefix] === now[prefix]) prefix++;
+
+      let suffix = 0;
+      while (suffix < lastText.length - prefix && suffix < now.length - prefix &&
+             lastText[lastText.length - 1 - suffix] === now[now.length - 1 - suffix]) suffix++;
+
+      const removed = lastText.length - prefix - suffix;
+      const added = now.slice(prefix, now.length - suffix);
+
+      if (removed > 0) send({ type: "delete", pos: prefix, length: removed });
+      if (added.length > 0) send({ type: "insert", pos: prefix, text: added });
+
+      lastText = now;
+    });
+  </script>
+</body>
+</html>
