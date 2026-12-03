@@ -1,80 +1,401 @@
 <!DOCTYPE html>
 <html>
-<body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shared editor</title>
+</head>
+<body style="font-family: sans-serif">
   <h3>Shared editor</h3>
-  <div id="status">connecting...</div>
-  <textarea id="editor" rows="12" cols="60"></textarea>
+  <div>
+    Room: <input id="room" size="12"> <button id="join">Join</button>
+    &nbsp; Your name: <input id="name" size="12">
+  </div>
+  <div id="status" style="margin: 6px 0; color: #555">starting...</div>
+  <div id="peers" style="margin: 8px 0"></div>
+  <textarea id="editor" rows="8" style="width: 100%; max-width: 480px; font-family: monospace"></textarea>
+  <div><label><input type="checkbox" id="lag"> Simulate lag (2s before my edits are sent)</label></div>
+
+  <h4>Live view (other people's cursors)</h4>
+  <div id="view" style="white-space: pre-wrap; font-family: monospace; line-height: 1.9;
+       border: 1px solid #ccc; padding: 22px 8px 8px; min-height: 60px; max-width: 480px"></div>
+
+  <h4>Internals (~struck~ = deleted)</h4>
+  <pre id="nodes" style="white-space: pre-wrap"></pre>
   <h4>Message log</h4>
   <pre id="log"></pre>
 
   <script>
     const editor = document.getElementById("editor");
-    const status = document.getElementById("status");
+    const statusEl = document.getElementById("status");
+    const nameBox = document.getElementById("name");
+    const roomBox = document.getElementById("room");
+    const joinBtn = document.getElementById("join");
+    const peersEl = document.getElementById("peers");
+    const viewEl = document.getElementById("view");
     const logEl = document.getElementById("log");
-    const ws = new WebSocket("ws://localhost:8765");
-    let lastText = "";
-    const logLines = [];
+    const nodesEl = document.getElementById("nodes");
+    const lagBox = document.getElementById("lag");
 
-    function log(direction, obj) {
-      logLines.push(direction + " " + JSON.stringify(obj));
-      if (logLines.length > 10) logLines.shift();
+    // ---------- room + server address ----------
+    const WS_PORT = 8765;
+    const cleanRoom = (s) => (s || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32);
+    const room = cleanRoom(new URLSearchParams(location.search).get("room")) || "main";
+    const host = location.hostname || "localhost";   // empty when opened as a file
+
+    roomBox.value = room;
+    function joinRoom() {
+      const r = cleanRoom(roomBox.value);
+      if (r) location.search = "?room=" + encodeURIComponent(r);
+    }
+    joinBtn.addEventListener("click", joinRoom);
+    roomBox.addEventListener("keydown", (e) => { if (e.key === "Enter") joinRoom(); });
+
+    // ---------- CRDT state ----------
+    const me = Math.random().toString(36).slice(2, 6);
+    nameBox.value = "user-" + me;
+    let lamport = 0;
+    const nodes = [];
+    const byId = new Map();
+    const peers = new Map();   // user id -> latest presence message
+
+    const key = (id) => id.c + "@" + id.u;
+    const opKey = (op) => (op.id ? op.type + ":" + key(op.id) : "presence");
+    const gt = (a, b) => a.c > b.c || (a.c === b.c && a.u > b.u);
+    const visible = () => nodes.filter((n) => !n.deleted);
+    const currentText = () => visible().map((n) => n.ch).join("");
+    const visibleIndexOf = (node) => {
+      let count = 0;
+      for (const n of nodes) {
+        if (n === node) return count;
+        if (!n.deleted) count++;
+      }
+    };
+
+    function integrate(op) {
+      lamport = Math.max(lamport, op.id.c);
+
+      if (op.type === "insert") {
+        if (byId.has(key(op.id))) return null;
+        let i = 0;
+        if (op.after) {
+          const ref = byId.get(key(op.after));
+          if (!ref) { console.warn("missing reference", op); return null; }
+          i = nodes.indexOf(ref) + 1;
+        }
+        while (i < nodes.length && gt(nodes[i].id, op.id)) i++;
+        const node = { id: op.id, ch: op.ch, deleted: false };
+        nodes.splice(i, 0, node);
+        byId.set(key(op.id), node);
+        return visibleIndexOf(node);
+      }
+
+      if (op.type === "delete") {
+        const node = byId.get(key(op.id));
+        if (!node || node.deleted) return null;
+        const idx = visibleIndexOf(node);
+        node.deleted = true;
+        return idx;
+      }
+      return null;
+    }
+
+    // visible position <-> character ID (cursors are stored as IDs)
+    function anchorAt(p) {
+      const v = visible();
+      return p > 0 && v[p - 1] ? v[p - 1].id : null;
+    }
+    function anchorIndex(anchor) {
+      if (!anchor) return 0;
+      const node = byId.get(key(anchor));
+      if (!node) return null;
+      return visibleIndexOf(node) + (node.deleted ? 0 : 1);
+    }
+
+    // ---------- sending: outbox, lag simulation, reconnect bookkeeping ----------
+    let ws = null;
+    let ready = false;        // true once this connection has received the history
+    let retry = 0;
+    let connState = "connecting...";
+    let myOps = [];           // my edits that the server may not have yet
+    const outbox = [];
+
+    const isOnline = () => ws !== null && ws.readyState === WebSocket.OPEN && ready;
+
+    function queue(msg) {
+      outbox.push({ msg, at: Date.now() + (lagBox.checked ? 2000 : 0) });
+    }
+    function send(msg) {
+      if (msg.type === "presence") {
+        if (!isOnline()) return;     // stale cursor positions aren't worth keeping
+      } else {
+        myOps.push(msg);
+      }
+      queue(msg);
+    }
+    setInterval(() => {
+      while (isOnline() && outbox.length && outbox[0].at <= Date.now()) {
+        const { msg } = outbox.shift();
+        ws.send(JSON.stringify(msg));
+        if (msg.type !== "presence") log("OUT", msg);
+      }
+    }, 50);
+
+    const logLines = [];
+    function log(dir, op) {
+      const short = op.type + " " + key(op.id) + (op.ch !== undefined ? " " + JSON.stringify(op.ch) : "");
+      logLines.push(dir + " " + short);
+      if (logLines.length > 8) logLines.shift();
       logEl.textContent = logLines.join("\n");
     }
 
-    function send(op) {
-      ws.send(JSON.stringify(op));
-      log("OUT", op);
-    }
-
-    ws.onopen = () => status.textContent = "connected";
-    ws.onclose = () => status.textContent = "disconnected";
-
-    ws.onmessage = (e) => {
-      const op = JSON.parse(e.data);
-      log("IN ", op);
-
-      if (op.type === "init") {
-        editor.value = lastText = op.text;
-        return;
-      }
-
-      // remember the cursor so it doesn't jump
-      let start = editor.selectionStart;
-      let end = editor.selectionEnd;
-
-      if (op.type === "insert") {
-        lastText = lastText.slice(0, op.pos) + op.text + lastText.slice(op.pos);
-        if (op.pos <= start) start += op.text.length;
-        if (op.pos <= end) end += op.text.length;
-      } else if (op.type === "delete") {
-        lastText = lastText.slice(0, op.pos) + lastText.slice(op.pos + op.length);
-        if (op.pos < start) start = Math.max(op.pos, start - op.length);
-        if (op.pos < end) end = Math.max(op.pos, end - op.length);
-      }
-
-      editor.value = lastText;
-      editor.setSelectionRange(start, end);
+    // ---------- presence ----------
+    const color = (user, alpha = 1) => {
+      let h = 0;
+      for (const c of user) h = (h * 31 + c.charCodeAt(0)) % 360;
+      return `hsl(${h} 70% 40% / ${alpha})`;
     };
 
-    // work out what changed by trimming the common start and end
-    editor.addEventListener("input", () => {
-      const now = editor.value;
-      let prefix = 0;
-      while (prefix < lastText.length && prefix < now.length &&
-             lastText[prefix] === now[prefix]) prefix++;
-
-      let suffix = 0;
-      while (suffix < lastText.length - prefix && suffix < now.length - prefix &&
-             lastText[lastText.length - 1 - suffix] === now[now.length - 1 - suffix]) suffix++;
-
-      const removed = lastText.length - prefix - suffix;
-      const added = now.slice(prefix, now.length - suffix);
-
-      if (removed > 0) send({ type: "delete", pos: prefix, length: removed });
-      if (added.length > 0) send({ type: "insert", pos: prefix, text: added });
-
-      lastText = now;
+    let lastSent = "";
+    function sendPresence() {
+      const start = anchorAt(editor.selectionStart);
+      const end = anchorAt(editor.selectionEnd);
+      const name = nameBox.value || me;
+      const sig = JSON.stringify([name, start, end]);
+      if (sig === lastSent) return;
+      lastSent = sig;
+      send({ type: "presence", user: me, name, start, end });
+    }
+    document.addEventListener("selectionchange", () => {
+      if (document.activeElement === editor) sendPresence();
     });
+    nameBox.addEventListener("input", () => { sendPresence(); renderPeers(); });
+
+    // ---------- rendering ----------
+    function lineCol(text, index) {
+      const before = text.slice(0, index);
+      return { line: before.split("\n").length, col: index - (before.lastIndexOf("\n") + 1) + 1 };
+    }
+
+    function updateStatus() {
+      statusEl.textContent =
+        `room "${room}" · ${connState} · ${peers.size + 1} online · ${currentText().length} chars`;
+    }
+
+    function renderPeers() {
+      peersEl.textContent = "";
+      const text = currentText();
+      const add = (user, label) => {
+        const s = document.createElement("span");
+        s.textContent = "● " + label;
+        s.style.color = color(user);
+        s.style.marginRight = "16px";
+        peersEl.appendChild(s);
+      };
+      add(me, (nameBox.value || me) + " (you)");
+      for (const [user, p] of peers) {
+        const idx = anchorIndex(p.end);
+        const where = idx === null ? "" : (() => {
+          const lc = lineCol(text, idx);
+          return ` (line ${lc.line}, col ${lc.col})`;
+        })();
+        add(user, p.name + where);
+      }
+    }
+
+    function renderView() {
+      const text = currentText();
+      const marks = [];
+      for (const [user, p] of peers) {
+        const s = anchorIndex(p.start), e = anchorIndex(p.end);
+        if (s === null || e === null) continue;
+        marks.push({ user, name: p.name, lo: Math.min(s, e), hi: Math.max(s, e), caret: e });
+      }
+
+      viewEl.textContent = "";
+      for (let i = 0; i <= text.length; i++) {
+        for (const m of marks) {
+          if (m.caret !== i) continue;
+          const caret = document.createElement("span");
+          caret.style.cssText = `position:relative; display:inline-block; width:0; height:1.2em;
+            vertical-align:text-bottom; border-left:2px solid ${color(m.user)}`;
+          const label = document.createElement("span");
+          label.textContent = m.name;
+          label.style.cssText = `position:absolute; top:-1.3em; left:-2px; font:10px sans-serif;
+            background:${color(m.user)}; color:#fff; padding:0 3px; white-space:nowrap`;
+          caret.appendChild(label);
+          viewEl.appendChild(caret);
+        }
+        if (i === text.length) break;
+        const span = document.createElement("span");
+        span.textContent = text[i];
+        const sel = marks.find((m) => i >= m.lo && i < m.hi);
+        if (sel) span.style.background = color(sel.user, 0.3);
+        viewEl.appendChild(span);
+      }
+    }
+
+    function render() {
+      nodesEl.textContent = nodes.slice(-40).map((n) =>
+        (n.deleted ? "~" + n.ch + "~" : n.ch === "\n" ? "\\n" : n.ch) + "·" + n.id.c + n.id.u.slice(0, 2)
+      ).join("  ");
+      renderView();
+      renderPeers();
+      updateStatus();
+    }
+
+    // ---------- connection with auto-reconnect + heartbeat ----------
+    let retryTimer = null;
+    let lastHeard = Date.now();
+    let pongSeen = false;          // has this server ever answered a ping?
+    let connectStartedAt = 0;
+
+    function handleClosed() {
+      ready = false;
+      peers.clear();
+      const delay = Math.min(500 * 2 ** retry, 5000);
+      retry++;
+      connState = `disconnected, retrying in ${delay / 1000}s (your edits are kept)`;
+      render();
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(connect, delay);
+    }
+
+    function connect() {
+      connState = retry ? "reconnecting..." : "connecting...";
+      updateStatus();
+      connectStartedAt = Date.now();
+      pongSeen = false;
+      ws = new WebSocket(`ws://${host}:${WS_PORT}/?room=${encodeURIComponent(room)}`);
+
+      ws.onopen = () => {
+        retry = 0;
+        lastHeard = Date.now();
+        connState = "connected as " + me;
+        updateStatus();
+      };
+      ws.onmessage = handleMessage;
+      ws.onclose = handleClosed;
+    }
+
+    // give up on a socket and start over (stale, silent, or stuck connecting)
+    function dropConnection() {
+      if (ws) {
+        ws.onclose = null;
+        ws.onmessage = null;
+        try { ws.close(); } catch (e) {}
+      }
+      retry = 0;
+      handleClosed();
+    }
+
+    function reconnectNow() {
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      clearTimeout(retryTimer);
+      retry = 0;
+      connect();
+    }
+
+    // ping every 3s; no reply for 10s, or stuck connecting for 5s, means start over
+    setInterval(() => {
+      if (!ws) return;
+      if (ws.readyState === WebSocket.CONNECTING && Date.now() - connectStartedAt > 5000) return dropConnection();
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (pongSeen && Date.now() - lastHeard > 10000) return dropConnection();
+      ws.send(JSON.stringify({ type: "ping" }));
+    }, 3000);
+
+    // coming back to the page or regaining network: refresh the connection right away
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      if (ws && ws.readyState === WebSocket.OPEN) dropConnection();   // may be stale after sleep
+      else reconnectNow();
+    });
+    window.addEventListener("online", reconnectNow);
+
+    function handleMessage(e) {
+      const msg = JSON.parse(e.data);
+      lastHeard = Date.now();
+      if (msg.type === "pong") { pongSeen = true; return; }
+
+      if (msg.type === "history") {
+        // remember the selection by character ID, so it survives the replay
+        const a = anchorAt(editor.selectionStart);
+        const b = anchorAt(editor.selectionEnd);
+
+        const have = new Set();
+        for (const op of msg.ops) { integrate(op); have.add(opKey(op)); }
+
+        // re-send my own edits that the server never received
+        myOps = myOps.filter((op) => !have.has(opKey(op)));
+        const queued = new Set(outbox.map((o) => opKey(o.msg)));
+        for (const op of myOps) if (!queued.has(opKey(op))) queue(op);
+
+        ready = true;
+        lastSent = "";
+        if (editor.value !== currentText()) {
+          editor.value = currentText();
+          editor.setSelectionRange(anchorIndex(a) ?? 0, anchorIndex(b) ?? 0);
+        }
+        render();
+        sendPresence();
+        return;
+      }
+      if (msg.type === "presence") { peers.set(msg.user, msg); render(); return; }
+      if (msg.type === "leave") { peers.delete(msg.user); render(); return; }
+
+      log("IN ", msg);
+      let start = editor.selectionStart;
+      let end = editor.selectionEnd;
+      const idx = integrate(msg);
+
+      if (idx !== null) {
+        if (msg.type === "insert") {
+          if (idx <= start) start++;
+          if (idx <= end) end++;
+        } else {
+          if (idx < start) start--;
+          if (idx < end) end--;
+        }
+        editor.value = currentText();
+        editor.setSelectionRange(start, end);
+        render();
+      }
+    }
+
+    // ---------- local edits ----------
+    editor.addEventListener("input", () => {
+      const before = currentText();
+      const now = editor.value;
+
+      let prefix = 0;
+      while (prefix < before.length && prefix < now.length && before[prefix] === now[prefix]) prefix++;
+      let suffix = 0;
+      while (suffix < before.length - prefix && suffix < now.length - prefix &&
+             before[before.length - 1 - suffix] === now[now.length - 1 - suffix]) suffix++;
+
+      const removed = before.length - prefix - suffix;
+      const added = now.slice(prefix, now.length - suffix);
+      const vis = visible();
+
+      for (const node of vis.slice(prefix, prefix + removed)) {
+        const op = { type: "delete", id: node.id };
+        integrate(op);
+        send(op);
+      }
+
+      let ref = prefix > 0 ? vis[prefix - 1] : null;
+      for (const ch of added) {
+        const op = { type: "insert", id: { c: ++lamport, u: me }, after: ref ? ref.id : null, ch };
+        integrate(op);
+        send(op);
+        ref = byId.get(key(op.id));
+      }
+      render();
+      sendPresence();
+    });
+
+    connect();
   </script>
 </body>
 </html>
